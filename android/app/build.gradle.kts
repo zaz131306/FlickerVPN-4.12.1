@@ -78,6 +78,21 @@ val coreSoFiles: List<File> = file("src/main/jniLibs").let { dir ->
     }
 }
 
+// ABI ядра, выведенные из того, что РЕАЛЬНО лежит на диске. Вычисление
+// вынесено сюда (а не в defaultConfig.ndk), чтобы тот же список мог
+// использовать buildType debug (x86_64 для эмулятора) — локальная val
+// внутри defaultConfig.ndk там не видна. Логика та же, что была:
+//   * jniLibs (восстановленное ядро) -> ровно найденные каталоги;
+//   * иначе AAR (сборка из Go) -> фильтр пустой, Gradle возьмёт из AAR
+//     всё, что там есть (AAR на этапе конфигурации ещё не распакован).
+val abiFromDisk: Set<String> = when {
+    coreSoFiles.isNotEmpty() ->
+        coreSoFiles.map { it.parentFile.name }.toSet()
+    coreAar.exists() ->
+        emptySet()
+    else -> emptySet()
+}
+
 android {
     namespace = "dev.flicker.vpn"
     compileSdk = 35
@@ -134,16 +149,8 @@ android {
             //   * jniLibs (восстановленное ядро) -> ровно найденные каталоги.
             // Пустой abiFilters означает «не фильтровать», так что ядро из AAR
             // со всеми четырьмя ABI пройдёт насквозь без потерь.
-            val abiFromDisk: Set<String> = when {
-                coreSoFiles.isNotEmpty() ->
-                    coreSoFiles.map { it.parentFile.name }.toSet()
-                coreAar.exists() ->
-                    // AAR ещё не распакован на этапе конфигурации; фильтр
-                    // оставляем пустым — Gradle возьмёт из AAR всё, что там есть,
-                    // а tools/build-libbox-aar.sh сам печатает список ABI.
-                    emptySet()
-                else -> emptySet()
-            }
+            // (Сам список — abiFromDisk, вычислен перед блоком android {}:
+            // его же использует buildType debug для x86_64.)
             if (abiFromDisk.isNotEmpty()) {
                 abiFilters += abiFromDisk
                 logger.lifecycle("[core] ABI в пакете: ${abiFromDisk.sorted().joinToString(", ")}")
@@ -246,6 +253,41 @@ android {
             isMinifyEnabled = false
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+
+            // 4.12.2: x86_64 libflickerbox.so из AAR — для эмулятора x86_64 в CI.
+            //
+            // Без этого debug APK arm64-only, и на x86_64-эмуляторе весь
+            // процесс приложения крутится под Berberis (трансляция arm64→x86_64)
+            // и не успевает дойти до attachApplication за ~10 с таймаута
+            // ActivityManager (PROC_START_TIMEOUT) — UI-тесты падают с
+            // "Instrumentation run failed due to failed to attach", 0 тестов
+            // (CI run 6, 2026-11-28; в logcat ноль FATAL EXCEPTION — не краш).
+            //
+            // x86_64 .so CI уже собирает (.github/workflows/android.yml:
+            // gomobile bind -target android/arm64,android/amd64, проверка
+            // обеих ABI в AAR) — он просто вырезался abiFilters={arm64-v8a},
+            // который выводится из предсобранного jniLibs/arm64-v8a/
+            // libflickerbox.so. Поэтому здесь добавляем x86_64 к списку,
+            // а релиз не трогаем вовсе (он остаётся ровно arm64-only).
+            //
+            // Перечисляем ПОЛНЫЙ список, а не только "x86_64": ndk.abiFilters
+            // buildType может как заменять defaultConfig, так и дополнять его
+            // (зависит от версии AGP) — полный список даёт верный итог
+            // в обоих случаях. Если abiFromDisk пуст (ядро только из AAR) —
+            // фильтр не ставим вовсе, Gradle возьмёт из AAR всё, что там есть.
+            //
+            // Дубликат arm64 .so (AAR + jniLibs) сборке не мешает: android job
+            // уже собирает релиз при обоих источниках, и в APK попадает
+            // jniLibs-версия (проверено: sha256 libflickerbox.so в release
+            // build20 и debug run 6 совпадают, 244b2eaf...). x86_64 есть
+            // только в AAR — дубликата там нет вовсе. Коммиченный jniLibs
+            // при этом НЕ удаляем: без AAR (локальная сборка без Go) он —
+            // единственный источник ядра.
+            ndk {
+                if (abiFromDisk.isNotEmpty()) {
+                    abiFilters += abiFromDisk + "x86_64"
+                }
+            }
         }
         release {
             // gomobile JNI: не урезать без аккуратных keep-правил.
@@ -325,10 +367,10 @@ android {
     //  существует только под arm64-v8a, APK без ядра — заведомо
     //  сломанные (см. историю в git: splits 4 ABI + universal).
     //
-    //  x86_64 остаётся только как отладочная сборка для эмулятора
-    //  (UI-тесты в CI): раньше это делал флаг -PnoAbiSplits, теперь
-    //  сплитов нет вовсе — debug всегда один APK. Реальный туннель
-    //  на эмуляторе не проверяется (ядро arm64-only) — он проверяется
+    //  x86_64 добавляется ТОЛЬКО в debug (см. ndk-блок в buildTypes.debug):
+    //  debug APK — один, с arm64 + x86_64 (ядро из AAR), релиз — как раньше,
+    //  только arm64. Реальный туннель на эмуляторе тестами не проверяется
+    //  (ScanUiTest/MainFlowsTest туннель не стартуют) — он проверяется
     //  только на телефоне.
     // -----------------------------------------------------------------------
 
@@ -630,8 +672,9 @@ dependencies {
 
     // 4.12.2: instrumented-тесты скана и основных сценариев на эмуляторе
     // x86_64 (см. .github/workflows/android.yml, job emulator-tests).
-    // Реальный туннель ими не покрывается (ядро arm64-only) — только UI
-    // и логика скана через подставной ProbeRunner.
+    // Реальный туннель ими не покрывается — только UI и логика скана
+    // через подставной ProbeRunner (ядро в debug APK есть и под x86_64,
+    // см. ndk-блок в buildTypes.debug, но тесты туннель не стартуют).
     androidTestImplementation("androidx.test.ext:junit-ktx:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
