@@ -263,8 +263,11 @@ android {
             val releaseConfig = signingConfigs.getByName("release")
             if (releaseConfig.storeFile != null) {
                 signingConfig = releaseConfig
-            } else {
-                // Не даём собрать «релиз» debug-ключом по умолчанию.
+            } else if (gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }) {
+                // Ключ нужен ТОЛЬКО для релизных задач. Этот блок выполняется
+                // на этапе конфигурации при ЛЮБОМ вызове Gradle — без этого
+                // guard даже assembleDebug/installDebug падали здесь же,
+                // хотя им подпись вообще не нужна (см. CI run 4, 2026-11-28).
                 // Падаем внятно, с инструкцией, а не выпускаем APK,
                 // который потом не установится на устройство пользователя.
                 throw GradleException(
