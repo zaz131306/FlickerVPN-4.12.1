@@ -220,8 +220,11 @@ jobs:
   emulator-tests:
     name: Emulator UI tests (scan + flows)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     needs: native-tests
+    env:
+      ANDROID_I_WANT_MY_TCG: 'yes'
+    
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -246,6 +249,7 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 4096
           disable-animations: true
+          emulator-boot-timeout: 1800
           script: |
             cd android
             chmod +x gradlew
