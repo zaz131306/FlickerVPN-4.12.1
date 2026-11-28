@@ -17,15 +17,24 @@
     <!-- кнопки -->
     <string name="btn_refresh">Обновить</string>
     <string name="btn_probe">Проверить</string>
+    <string name="btn_cancel_probe">Отмена</string>
     <string name="btn_connect">Подключить</string>
     <string name="btn_disconnect">Отключить</string>
     <string name="btn_settings">Настройки</string>
     <string name="action_connect_here">Подключиться</string>
     <string name="action_about">О программе</string>
 
+    <!-- фильтр списка (4.12.2) -->
+    <string name="filter_alive_only">Только живые</string>
+    <string name="sort_latency_off">Как в списке</string>
+    <string name="sort_latency_on">По задержке ↓</string>
+    <string name="empty_hint_filtered">По фильтру ничего не показано — снимите «Только живые» или очистите поиск</string>
+
     <!-- статусы -->
     <string name="status_connected">ПОДКЛЮЧЕНО</string>
     <string name="status_disconnected">НЕ ПОДКЛЮЧЕНО</string>
+    <string name="status_failed">ОШИБКА</string>
+    <string name="status_failed_reason">Не удалось: %1$s</string>
     <string name="status_connected_to">Подключено: %1$s</string>
     <string name="status_selected">Выбран: %1$s</string>
     <string name="status_no_selection">Выберите сервер из списка</string>

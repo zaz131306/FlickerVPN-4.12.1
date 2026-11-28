@@ -281,6 +281,41 @@
         android:indeterminateTint="@color/accent"
         android:visibility="invisible" />
 
+    <!-- ══ 4.12.2: ФИЛЬТР СПИСКА ══
+         «Только живые» + сортировка по задержке — то, чего не хватало скану
+         4.12.1: список показывал все узлы без зелёного/мёртвого и без фильтра. -->
+    <LinearLayout
+        android:id="@+id/filterRow"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="12dp"
+        android:layout_marginTop="4dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <CheckBox
+            android:id="@+id/cbAliveOnly"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/filter_alive_only"
+            android:textColor="@color/text"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnSortLatency"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:background="@drawable/mode_btn"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp"
+            android:text="@string/sort_latency_off"
+            android:textColor="@color/text"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <TextView
         android:id="@+id/emptyHint"
         android:layout_width="match_parent"

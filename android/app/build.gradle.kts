@@ -89,6 +89,9 @@ android {
         versionCode = versionProp("VERSION_CODE", "401").toInt()
         versionName = versionProp("VERSION_NAME", "4.0.1")
 
+        // 4.12.2: раннер instrumented-тестов (эмулятор в CI).
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
         // Версия NDK зафиксирована явно и совпадает в трёх местах:
         //   android/app/build.gradle.kts (здесь), tools/build-libbox-aar.sh,
         //   .github/workflows/android.yml.
@@ -301,21 +304,28 @@ android {
     }
 
     // -----------------------------------------------------------------------
-    //  ABI-сплиты: четыре отдельных APK + один universal.
-    //  Так же устроен релиз ByeByeDPI-x-tg (app-arm64-v8a-release.apk … +
-    //  app-universal-release.apk) и sing-box-for-android.
+    //  ABI-сплиты (4.12.2 — решение: ТОЛЬКО arm64-v8a).
     //
-    //  universalApk = true обязателен, если раздаёшь одну ссылку «для всех».
-    //  Он содержит .so под все ABI, поэтому заметно тяжелее — но ставится везде.
+    //  Ядро libflickerbox.so существует только под arm64-v8a (vendored
+    //  jniLibs + gomobile AAR фильтруется abiFilters={arm64}). Сплиты
+    //  armeabi-v7a/x86/x86_64 собирались БЕЗ ядра: на таком устройстве
+    //  приложение открывается через initWithoutNative, но любой VPN-узел
+    //  недоступен — это поставка заведомо сломанных APK. Universal-APK
+    //  был «универсальным» только по имени (тот же размер, что arm64).
+    //  Поэтому релизные сплиты — один arm64-v8a.
     //
-    //  Включать ТОЛЬКО после того, как AAR пересобран под все четыре цели.
+    //  x86_64 остаётся только как отладочная сборка для эмулятора
+    //  (UI-тесты в CI): ./gradlew -PnoAbiSplits connectedDebugAndroidTest
+    //  отключает сплиты совсем — один APK без ядра, для тестов UI.
+    //  Реальный туннель на эмуляторе не проверяется (ядро arm64-only) —
+    //  он проверяется только на телефоне.
     // -----------------------------------------------------------------------
     splits {
         abi {
-            isEnable = true
+            isEnable = !project.hasProperty("noAbiSplits")
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
-            isUniversalApk = true
+            include("arm64-v8a")
+            isUniversalApk = false
         }
     }
 
@@ -614,6 +624,16 @@ dependencies {
     // пройдёт «зелёным», не проверив ровным счётом ничего.
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+
+    // 4.12.2: instrumented-тесты скана и основных сценариев на эмуляторе
+    // x86_64 (см. .github/workflows/android.yml, job emulator-tests).
+    // Реальный туннель ими не покрывается (ядро arm64-only) — только UI
+    // и логика скана через подставной ProbeRunner.
+    androidTestImplementation("androidx.test.ext:junit-ktx:1.2.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("org.json:json:20240303")
 }
 
 // ---------------------------------------------------------------------------

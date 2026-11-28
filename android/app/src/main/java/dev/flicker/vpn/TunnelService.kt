@@ -235,6 +235,10 @@ open class TunnelService : VpnService(), PlatformInterface, CommandServerHandler
     @Volatile
     private var pendingServerJson: String? = null
 
+    /** 4.12.2: какой узел сейчас подключается (гард от двойного CONNECT). */
+    @Volatile
+    private var connectingServerJson: String? = null
+
     private val sessionDeadNodes = mutableSetOf<String>()
     private var autoSwitchCount = 0
     private val AUTO_SWITCH_MAX = 8
@@ -464,6 +468,16 @@ open class TunnelService : VpnService(), PlatformInterface, CommandServerHandler
                     Log.i(FlickerApp.TAG, "ядро ещё инициализируется — подключение отложено")
                     ensureInitialized()
                     pendingServerJson = serverJson
+                } else if (AppState.status == ServiceStatus.Connecting) {
+                    // 4.12.2: гард от двойного запуска. Второй ACTION_CONNECT,
+                    // пока первый ещё поднимает туннель, игнорируется:
+                    // без этого два параллельных buildAndStart гоняются
+                    // за commandServer/startOrReloadService. UI тоже
+                    // блокирует кнопку (UiState.connecting), это — второй
+                    // рубеж на случай старта из плитки/уведомления.
+                    // Авто-переключение (handleDeadNode) вызывает startTunnel
+                    // напрямую и сюда не попадает.
+                    Log.i(FlickerApp.TAG, "onStartCommand: повторный CONNECT во время подключения к ${connectingServerJson?.let { runCatching { JSONObject(it).optString("name") }.getOrNull() } ?: "?"} — игнорирую")
                 } else {
                     startTunnel(serverJson)
                 }
@@ -580,6 +594,8 @@ open class TunnelService : VpnService(), PlatformInterface, CommandServerHandler
             stopSelf()
             return
         }
+        // 4.12.2: какой узел сейчас подключается — для гарда в onStartCommand.
+        connectingServerJson = serverJson
         AppState.update(ServiceStatus.Connecting)
         ioScope.launch {
             val result = runCatching { buildAndStart(serverJson) }
@@ -1106,6 +1122,7 @@ open class TunnelService : VpnService(), PlatformInterface, CommandServerHandler
         }
         started = false
         currentServerJson = null
+        connectingServerJson = null
 
         handoverJob?.cancel()
         handoverJob = null

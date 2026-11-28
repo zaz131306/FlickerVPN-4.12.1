@@ -464,6 +464,77 @@ func TestRunPipelineMixed(t *testing.T) {
 	}
 }
 
+// Регрессия 4.12.2: Run() обязан стримить ровно один итоговый вердикт
+// stage == "done" на каждый spec, как только узел готов, — с тем же
+// Alive/LatencyMs/ErrClass, что и в итоговом Result. Без этого Kotlin
+// не может применять результаты инкрементно, и обрыв прогона по таймауту
+// выбрасывает все уже проверенные узлы (баг «скан 120 секунд и слетел»).
+func TestRunEmitsDoneVerdictPerSpec(t *testing.T) {
+	hyPort, stop := startHY2Server(t, "run-pass", "obfs-run")
+	defer stop()
+	silentPort, stopSilent := startUDPSilent(t)
+	defer stopSilent()
+	plain, secure := startTargetServers(t)
+
+	opts := Options{Mode: "full", HTTPRetries: 2, Concurrency: 4, QUICTimeoutMs: 1500, HTTPTimeoutMs: 6000}
+	opts.Targets = &Targets{
+		GstaticHost: "127.0.0.1", GstaticPort: portOf(t, plain.URL), GstaticPath: "/generate_204",
+		CloudflareHost: "127.0.0.1", CloudflarePort: portOf(t, secure.URL), CloudflarePath: "/cdn-cgi/trace",
+		GeoIPHost: "127.0.0.1", GeoIPPort: portOf(t, plain.URL), GeoIPPath: "/json/",
+		InsecureTLS: true,
+	}
+	specs := []ServerSpec{
+		{ID: "alive", Host: "127.0.0.1", Port: hyPort, Auth: "run-pass", ObfsType: "salamander", ObfsPassword: "obfs-run"},
+		{ID: "blackhole", Host: "127.0.0.1", Port: silentPort, Auth: "x"},
+		{ID: "bad-dns", Host: "flicker-nonexistent-host-42.invalid", Port: 443, Auth: "x"},
+		{ID: "bad-auth", Host: "127.0.0.1", Port: hyPort, Auth: "wrong", ObfsType: "salamander", ObfsPassword: "obfs-run"},
+	}
+
+	stages := make(chan StageResult, 128)
+	results := Run(context.Background(), specs, opts, func(sr StageResult) { stages <- sr })
+	close(stages)
+
+	byID := map[string]Result{}
+	for _, r := range results {
+		byID[r.ID] = r
+	}
+	done := map[string]StageResult{}
+	for sr := range stages {
+		if sr.Stage != "done" {
+			continue
+		}
+		if _, dup := done[sr.ID]; dup {
+			t.Fatalf("вердикт done для %s пришёл дважды", sr.ID)
+		}
+		done[sr.ID] = sr
+	}
+	if len(done) != len(specs) {
+		t.Fatalf("ожидали done по каждому узлу (%d), получили %d: %v", len(specs), len(done), done)
+	}
+	for _, spec := range specs {
+		d := done[spec.ID]
+		want := byID[spec.ID]
+		if d.OK != want.Alive {
+			t.Fatalf("%s: done.OK=%v, а Result.Alive=%v (%+v)", spec.ID, d.OK, want.Alive, want)
+		}
+		if d.LatencyMs != want.LatencyMs {
+			t.Fatalf("%s: done.LatencyMs=%d, а Result=%d", spec.ID, d.LatencyMs, want.LatencyMs)
+		}
+		if d.ErrClass != want.ErrClass {
+			t.Fatalf("%s: done.ErrClass=%q, а Result=%q", spec.ID, d.ErrClass, want.ErrClass)
+		}
+		if !want.Alive && d.Fatal != true {
+			t.Fatalf("%s: мёртвый узел обязан иметь Fatal=true в done", spec.ID)
+		}
+	}
+	if done["bad-dns"].ErrClass != ErrDNS {
+		t.Fatalf("bad-dns: done должен нести класс dns, получили %q", done["bad-dns"].ErrClass)
+	}
+	if done["alive"].LatencyMs < 0 || done["alive"].TcpMs < 0 {
+		t.Fatalf("alive: done обязан нести latencyMs и tcpMs: %+v", done["alive"])
+	}
+}
+
 // Регрессия: сервер принимает HY2-auth, но его outbound висит (не отвечает
 // на CONNECT). Без жёсткого таймаута tunnel-диала проверка блокировалась
 // навсегда (keep-alive не даёт QUIC-соединению умереть).

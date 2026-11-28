@@ -130,7 +130,10 @@ object Repository {
         val probing: Boolean = false,
         val statusText: String = "",
         val connected: Boolean = false,
-        val connectedName: String = ""
+        val connectedName: String = "",
+        /** 4.12.2: идёт подключение — кнопка «Подключить» блокируется,
+         *  чтобы двойной тап не запускал два параллельных startTunnel. */
+        val connecting: Boolean = false
     )
 
     private val _servers = MutableStateFlow<List<ServerRow>>(emptyList())
@@ -906,6 +909,110 @@ object Repository {
     // ---------- проверка живости ----------
 
     /**
+     * Шов для тестов: запуск прогона проб. В проде — нативное ядро
+     * (Mobile.probeServers); в instrumented-тестах на эмуляторе x86_64,
+     * где libflickerbox.so нет (ядро только arm64), — подставной раннер
+     * с заранее заданными вердиктами. Прод-путь при этом не меняется.
+     *
+     * Публичный var, но только для тестов; в релизной сборке всегда null.
+     */
+    interface ProbeRunner {
+        /** Запустить прогон. Колбэки — сырые JSON-строки (как у ProbeListener). */
+        fun run(specsJson: String, optsJson: String, onStage: (String) -> Unit, onDone: (String) -> Unit): Boolean
+        /** Отменить активный прогон; onDone обязан прийти с {"cancelled":true}. */
+        fun cancel()
+    }
+
+    /** Тестовый шов (см. ProbeRunner). null в проде. */
+    @Volatile
+    var probeRunnerOverride: ProbeRunner? = null
+
+    /** Запрос отмены текущего прогона (кнопка «Отмена» / страховка по времени). */
+    @Volatile
+    private var probeCancelRequested = false
+
+    private val realProbeRunner = object : ProbeRunner {
+        override fun run(
+            specsJson: String,
+            optsJson: String,
+            onStage: (String) -> Unit,
+            onDone: (String) -> Unit,
+        ): Boolean = Native.run("probeServers") {
+            Mobile.probeServers(specsJson, optsJson, object : dev.flicker.mobile.ProbeListener {
+                override fun onProbeStage(resultJSON: String) = onStage(resultJSON)
+                override fun onProbeDone(resultJSON: String) = onDone(resultJSON)
+            })
+        }
+
+        override fun cancel() {
+            Native.run("cancelProbe") { Mobile.cancelProbe() }
+        }
+    }
+
+    /**
+     * Применить пачку вердиктов (stage "done") к хранилищу серверов.
+     *
+     * Прод: Go-сторона (Mobile.applyProbeResults) — она же ведёт статистику
+     * живости (checksOk/checksTotal, окно нестабильности). Каждый вердикт
+     * применяется РОВНО один раз: фаза 1 — только мёртвые по TCP,
+     * фаза 2 — все, кто дошёл до глубокого проба.
+     *
+     * Тесты (override != null, ядра нет): та же семантика напрямую по списку —
+     * ping/lastCheckAt/lastError, откуда ServerRow.fromJson выводит alive.
+     */
+    private fun applyVerdicts(batch: List<JSONObject>) {
+        if (batch.isEmpty()) return
+        if (probeRunnerOverride != null) {
+            val now = System.currentTimeMillis()
+            val byId = batch.associateBy { it.optString("id") }
+            val updated = _servers.value.map { row ->
+                val v = byId[row.id] ?: return@map row
+                val alive = v.optBoolean("alive")
+                // Пинг: медиана глубокого проба; если её нет (живой, но
+                // без замера) — TCP-рукопожатие. Без этого живой вердикт
+                // с latencyMs=-1 после republish выродился бы в мёртвого:
+                // ServerRow.fromJson выводит alive из ping/lastCheckAt.
+                val pingMs = v.optInt("latencyMs", -1).takeIf { it >= 0 }
+                    ?: v.optInt("tcpMs", -1).takeIf { it >= 0 }
+                row.copy(
+                    alive = if (alive) 1 else 0,
+                    ping = if (alive) pingMs else -2,
+                    lastError = v.optString("error"),
+                )
+            }
+            val arr = JSONArray()
+            updated.forEach { row ->
+                val o = try {
+                    JSONObject(row.json)
+                } catch (e: Exception) {
+                    JSONObject()
+                }
+                o.put("alive", row.alive)
+                if (row.ping != null) o.put("ping", row.ping) else o.remove("ping")
+                o.put("lastCheckAt", now)
+                o.put("lastError", row.lastError)
+                arr.put(o)
+            }
+            saveServers(arr.toString())
+            return
+        }
+        val batchJson = JSONArray(batch).toString()
+        val appliedJson = Native.call("applyProbeResults", fallback = "") {
+            Mobile.applyProbeResults(serversJson, batchJson, System.currentTimeMillis())
+        }
+        if (appliedJson.isNotBlank()) {
+            try {
+                val applied = JSONObject(appliedJson)
+                saveServers(applied.optJSONArray("servers")?.toString() ?: serversJson)
+            } catch (e: Exception) {
+                Log.w(FlickerApp.TAG, "applyProbeResults: не разобрать ответ ядра", e)
+            }
+        } else {
+            Log.w(FlickerApp.TAG, "applyProbeResults: ядро не вернуло результат — пачка из ${batch.size} вердиктов потеряна")
+        }
+    }
+
+    /**
      * Проба всех вероятных серверов. Колбэки — на Go-потоке.
      *
      * ИЗМЕНЕНИЯ (те же три проблемы, что в refresh):
@@ -916,7 +1023,8 @@ object Repository {
      *     не позвала onProbeDone.
      */
     fun probeAll(onStage: (String, JSONObject) -> Unit, onDone: (String) -> Unit) {
-        if (!Native.ready) {
+        val usingOverride = probeRunnerOverride != null
+        if (!usingOverride && !Native.ready) {
             onDone(Native.userVisibleError ?: "Ядро не загружено")
             return
         }
@@ -937,83 +1045,234 @@ object Repository {
             return
         }
 
-        val specs = Native.call("probeSpecsFromServers", fallback = "[]") {
-            Mobile.probeSpecsFromServers(serversJson, allowHY2)
-        }
-        val specCount = try {
-            JSONArray(specs).length()
-        } catch (e: Exception) {
-            0
-        }
-        if (specCount == 0) {
+        // Порядок и лимит — ScanPlanner: встроенные → живые → непроверенные
+        // → мёртвые, не более MAX_NODES_PER_RUN за запуск.
+        val planned = dev.flicker.vpn.scan.ScanPlanner.plan(
+            _servers.value.map {
+                dev.flicker.vpn.scan.ScanPlanner.Node(it.id, bootstrapRank[it.id], it.alive, it.ping)
+            },
+        )
+        if (planned.isEmpty()) {
             onDone("Проверять нечего — сначала обновите подписки")
             return
         }
+        val total = planned.size
+        val plannedById = planned.associateBy { it.id }
 
         setUi { it.copy(probing = true, statusText = "Проверка серверов…") }
 
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        var phase = 1
+        var phase1Checked = 0
+        var phase1Dead = 0
+        var phase1Candidates = 0
+        var phase2Checked = 0
+        var phase2Alive = 0
+        var phase2Dead = 0
+        val deepIds = LinkedHashSet<String>()
+        val pendingVerdicts = ArrayList<JSONObject>()
+        var lastFlushAt = startedAt
+
+        fun evaluated(): Int = phase1Dead + phase2Checked
+        fun progressText(): String = if (phase == 1) {
+            "Фаза 1/2 · проверено $phase1Checked/$total · кандидатов $phase1Candidates"
+        } else {
+            "Фаза 2/2 · проверено ${evaluated()}/$total · живых $phase2Alive"
+        }
+
+        fun flushVerdicts(force: Boolean) {
+            if (pendingVerdicts.isEmpty()) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!force && pendingVerdicts.size < dev.flicker.vpn.scan.ScanPlanner.APPLY_BATCH_SIZE &&
+                now - lastFlushAt < dev.flicker.vpn.scan.ScanPlanner.APPLY_FLUSH_MS
+            ) return
+            val batch = pendingVerdicts.toList()
+            pendingVerdicts.clear()
+            lastFlushAt = now
+            applyVerdicts(batch)
+        }
+
         fun finish(msg: String) {
             if (!finished.compareAndSet(false, true)) return
             probeTimeoutJob?.cancel()
             probeTimeoutJob = null
-            setUi { it.copy(probing = false) }
+            setUi { it.copy(probing = false, statusText = "") }
             onDone(msg)
         }
 
-        val opts = JSONObject().apply {
-            put("mode", "full")
-            put("concurrency", PROBE_CONCURRENCY)
-        }.toString()
-
-        val started = Native.run("probeServers") {
-            Mobile.probeServers(specs, opts, object : dev.flicker.mobile.ProbeListener {
-                override fun onProbeStage(resultJSON: String) {
-                    try {
-                        val o = JSONObject(resultJSON)
-                        onStage(o.optString("id"), o)
-                    } catch (e: Exception) {
-                        Log.w(FlickerApp.TAG, "stage", e)
-                    }
-                }
-
-                override fun onProbeDone(resultJSON: String) {
-                    try {
-                        val o = JSONObject(resultJSON)
-                        if (o.has("error")) {
-                            finish("Ошибка: ${o.optString("error")}")
-                            return
-                        }
-                        val results = o.optJSONArray("results")?.toString() ?: "[]"
-                        val appliedJson = Native.call("applyProbeResults", fallback = "") {
-                            Mobile.applyProbeResults(serversJson, results, System.currentTimeMillis())
-                        }
-                        if (appliedJson.isNotBlank()) {
-                            val applied = JSONObject(appliedJson)
-                            saveServers(applied.optJSONArray("servers")?.toString() ?: serversJson)
-                            finish("Проверка: живых ${applied.optInt("alive")}/${o.optInt("total")} за ${o.optLong("elapsedMs") / 1000} c")
-                        } else {
-                            finish("Проверка завершена, но применить результаты не удалось")
-                        }
-                    } catch (e: Exception) {
-                        Log.e(FlickerApp.TAG, "probeDone", e)
-                        finish("Ошибка: ${e.message}")
-                    }
-                }
-            })
-        }
-        if (!started) {
-            finish("Не удалось запустить проверку")
-            return
+        fun finishWithSummary(partial: Boolean, timedOut: Boolean, error: String?) {
+            flushVerdicts(force = true)
+            val summary = dev.flicker.vpn.scan.ScanPlanner.ScanSummary(
+                checked = evaluated(), alive = phase2Alive, dead = phase1Dead + phase2Dead,
+                total = total, elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt,
+                partial = partial, timedOut = timedOut, error = error,
+            )
+            finish(dev.flicker.vpn.scan.ScanPlanner.formatSummary(summary))
         }
 
+        fun verdictFrom(o: JSONObject): JSONObject = JSONObject().apply {
+            put("id", o.optString("id"))
+            put("alive", o.optBoolean("ok"))
+            put("latencyMs", o.optInt("latencyMs", -1))
+            put("tcpMs", o.optInt("tcpMs", -1))
+            put("errClass", o.optString("errClass"))
+            put("error", o.optString("error"))
+            put("country", o.optString("country"))
+            put("countryCode", o.optString("countryCode"))
+            put("exitIp", o.optString("exitIp"))
+        }
+
+        // JSON только нужных узлов — Go строит спеки именно по ним.
+        // Подставной раннер (тесты) читает id из тех же объектов.
+        fun serversJsonFor(ids: Set<String>?): String {
+            val rows = if (ids == null) {
+                _servers.value.filter { it.id in plannedById }
+            } else {
+                _servers.value.filter { it.id in ids }
+            }
+            val arr = JSONArray()
+            rows.forEach {
+                try {
+                    arr.put(JSONObject(it.json))
+                } catch (e: Exception) {
+                    Log.w(FlickerApp.TAG, "probeAll: битый json узла ${it.id}", e)
+                }
+            }
+            return arr.toString()
+        }
+
+        fun specsJsonFor(ids: Set<String>?): String {
+            val input = serversJsonFor(ids)
+            if (usingOverride) return input
+            return Native.call("probeSpecsFromServers", fallback = "[]") {
+                Mobile.probeSpecsFromServers(input, allowHY2)
+            }
+        }
+
+        fun handleStage(rawJson: String) {
+            val o = try {
+                JSONObject(rawJson)
+            } catch (e: Exception) {
+                Log.w(FlickerApp.TAG, "stage", e)
+                return
+            }
+            onStage(o.optString("id"), o)
+            // Вердикт по узлу — только stage "done" (см. probe.Run):
+            // отдельные этапы (tcp/quic/http) живость не доказывают.
+            if (o.optString("stage") != "done") return
+            val id = o.optString("id")
+            if (id.isEmpty() || id !in plannedById) return
+            if (phase == 1) {
+                phase1Checked++
+                if (o.optBoolean("ok")) {
+                    phase1Candidates++
+                    deepIds.add(id)
+                } else {
+                    phase1Dead++
+                    pendingVerdicts.add(verdictFrom(o))
+                }
+            } else {
+                phase2Checked++
+                if (o.optBoolean("ok")) phase2Alive++ else phase2Dead++
+                pendingVerdicts.add(verdictFrom(o))
+            }
+            flushVerdicts(force = false)
+            setUi { it.copy(statusText = progressText()) }
+        }
+
+        // Обратный вызов завершения фазы. Kotlin НЕ разрешает вызов
+        // локальной функции до её объявления (проверено kotlinc 1.9.24),
+        // а startPhase и handlePhaseDone рекурсивны друг через друга:
+        // startPhase передаёт handlePhaseDone раннеру, handlePhaseDone
+        // запускает startPhase(2). Поэтому — lateinit-переменная,
+        // присваивается после объявления handlePhaseDone, до startPhase(1).
+        lateinit var onPhaseDone: (String) -> Unit
+
+        fun startPhase(phaseNo: Int) {
+            if (finished.get() || probeCancelRequested) {
+                finishWithSummary(partial = true, timedOut = false, error = null)
+                return
+            }
+            phase = phaseNo
+            val (specs, opts) = if (phaseNo == 1) {
+                specsJsonFor(null) to JSONObject().apply {
+                    put("mode", "full")
+                    put("concurrency", PROBE_QUICK_CONCURRENCY)
+                    put("skipHttp", true)
+                    put("skipQuic", true)
+                }.toString()
+            } else {
+                specsJsonFor(deepIds) to JSONObject().apply {
+                    put("mode", "full")
+                    put("concurrency", PROBE_CONCURRENCY)
+                }.toString()
+            }
+            val specCount = try {
+                JSONArray(specs).length()
+            } catch (e: Exception) {
+                0
+            }
+            if (specCount == 0) {
+                finishWithSummary(partial = false, timedOut = false, error = null)
+                return
+            }
+            setUi { it.copy(statusText = progressText()) }
+            val runner = probeRunnerOverride ?: realProbeRunner
+            val started = runner.run(
+                specs, opts,
+                { raw -> handleStage(raw) },
+                { raw -> onPhaseDone(raw) },
+            )
+            if (!started) {
+                finishWithSummary(partial = true, timedOut = false, error = "не удалось запустить проверку")
+            }
+        }
+
+        fun handlePhaseDone(rawJson: String) {
+            if (finished.get()) return
+            val o = try {
+                JSONObject(rawJson)
+            } catch (e: Exception) {
+                JSONObject()
+            }
+            if (o.has("error")) {
+                finishWithSummary(partial = true, timedOut = false, error = o.optString("error"))
+                return
+            }
+            val cancelled = probeCancelRequested || o.optBoolean("cancelled")
+            flushVerdicts(force = true)
+            if (phase == 1) {
+                if (cancelled) {
+                    finishWithSummary(partial = true, timedOut = false, error = null)
+                    return
+                }
+                if (deepIds.isEmpty()) {
+                    // Все умерли ещё на TCP — глубокий проб не нужен.
+                    finishWithSummary(partial = false, timedOut = false, error = null)
+                    return
+                }
+                startPhase(2)
+            } else {
+                finishWithSummary(partial = cancelled, timedOut = false, error = null)
+            }
+        }
+
+        onPhaseDone = ::handlePhaseDone
+
+        probeCancelRequested = false
         probeTimeoutJob = scope.launch {
-            delay(PROBE_TIMEOUT_MS)
+            // Страховка, а не гильотина: останавливаем старт новых узлов,
+            // но уже проверенные результаты СОХРАНЯЮТСЯ (см. finishWithSummary).
+            delay(dev.flicker.vpn.scan.ScanPlanner.SCAN_GUARD_TIMEOUT_MS)
             if (finished.get()) return@launch
-            Log.w(FlickerApp.TAG, "probeAll: таймаут ${PROBE_TIMEOUT_MS / 1000}с — отменяю")
-            Native.run("cancelProbe") { Mobile.cancelProbe() }
-            finish("Проверка не завершилась за ${PROBE_TIMEOUT_MS / 1000} с — отменена")
+            Log.w(FlickerApp.TAG, "probeAll: страховка ${dev.flicker.vpn.scan.ScanPlanner.SCAN_GUARD_TIMEOUT_MS / 1000}с — останавливаю, результаты сохранены")
+            probeCancelRequested = true
+            probeRunnerOverride?.cancel() ?: Native.run("cancelProbe") { Mobile.cancelProbe() }
+            finishWithSummary(partial = true, timedOut = true, error = null)
         }
+
+        startPhase(1)
     }
 
     private var probeTimeoutJob: Job? = null
@@ -1024,11 +1283,13 @@ object Repository {
      * 4 — компромисс: 25 узлов всё ещё проверяются за секунды.
      */
     private const val PROBE_CONCURRENCY = 4
-    private const val PROBE_TIMEOUT_MS = 120_000L
+    /** Фаза 1 — только TCP-рукопожатие: дешёвая, можно шире. */
+    private const val PROBE_QUICK_CONCURRENCY = 12
 
     /** Отмена текущей проверки. Безопасно звать в любой момент. */
     fun cancelProbe() {
-        Native.run("cancelProbe") { Mobile.cancelProbe() }
+        probeCancelRequested = true
+        probeRunnerOverride?.cancel() ?: Native.run("cancelProbe") { Mobile.cancelProbe() }
     }
 
     /** Лучший живой сервер (первый в отсортированном списке с ping>=0). */

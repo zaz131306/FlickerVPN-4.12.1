@@ -24,6 +24,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.switchmaterial.SwitchMaterial
 import dev.flicker.mobile.Mobile
 import dev.flicker.vpn.core.tgws.TgWsClient
@@ -85,6 +86,9 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             }
+            // 4.12.2: подключение завершено любым исходом — снимаем флаг,
+            // иначе кнопка «Подключить» останется заблокированной навсегда.
+            Repository.setUi { it.copy(connecting = false) }
             if (!connected && !message.isNullOrEmpty()) {
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle(R.string.dlg_error_title)
@@ -119,10 +123,21 @@ class MainActivity : AppCompatActivity() {
         )
         binding.serverList.layoutManager = LinearLayoutManager(this)
         binding.serverList.adapter = adapter
+        // 4.12.2: ListAdapter считает diff асинхронно — пустота по фильтру
+        // (см. updateEmptyHint) обновляется, когда diff реально применился.
+        adapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
+            override fun onChanged() = updateEmptyHint()
+            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = updateEmptyHint()
+            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) = updateEmptyHint()
+        })
 
         binding.btnRefresh.setOnClickListener { refreshSubs() }
         binding.btnProbe.setOnClickListener {
-            if (Repository.ui.value.connected) {
+            // 4.12.2: во время скана кнопка — «Отмена»: проверенное
+            // сохраняется, скан завершается частичным итогом.
+            if (Repository.ui.value.probing) {
+                Repository.cancelProbe()
+            } else if (Repository.ui.value.connected) {
                 toast(getString(R.string.probe_disabled_while_connected))
             } else {
                 probeServers()
@@ -132,6 +147,22 @@ class MainActivity : AppCompatActivity() {
             if (Repository.ui.value.connected) disconnect() else connectSelected()
         }
         binding.btnSettings.setOnClickListener { showSettings() }
+
+        // 4.12.2: фильтр списка (состояние — в Prefs, переживает перезапуск).
+        adapter.setAliveOnly(Prefs.listAliveOnly(this))
+        adapter.setSortByLatency(Prefs.listSortByLatency(this))
+        binding.cbAliveOnly.isChecked = Prefs.listAliveOnly(this)
+        binding.cbAliveOnly.setOnCheckedChangeListener { _, checked ->
+            Prefs.setListAliveOnly(this, checked)
+            adapter.setAliveOnly(checked)
+            renderUi()
+        }
+        binding.btnSortLatency.setOnClickListener {
+            val next = !adapter.isSortByLatency()
+            Prefs.setListSortByLatency(this, next)
+            adapter.setSortByLatency(next)
+            renderUi()
+        }
 
         binding.btnModeBypass.setOnClickListener { setMode(Prefs.MODE_BYPASS) }
         binding.btnModeVpn.setOnClickListener { setMode(Prefs.MODE_VPN) }
@@ -159,6 +190,15 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
+        // 4.12.2: коллектор — ДО проверки ядра. Раньше он запускался только
+        // при загруженном ядре, и на устройстве/эмуляторе без libflickerbox.so
+        // список не обновлялся вообще (ни после seeding, ни после скана
+        // через подставной раннер в instrumented-тестах).
+        lifecycleScope.launch {
+            combine(Repository.servers, Repository.ui) { s, u -> Pair(s, u) }
+                .collect { renderUi() }
+        }
+
         if (!FlickerApp.nativeReady) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.dlg_error_title)
@@ -167,11 +207,6 @@ class MainActivity : AppCompatActivity() {
                 .show()
             renderUi()
             return
-        }
-
-        lifecycleScope.launch {
-            combine(Repository.servers, Repository.ui) { s, u -> Pair(s, u) }
-                .collect { renderUi() }
         }
 
         if (Prefs.mode(this) != Prefs.MODE_BYPASS &&
@@ -194,6 +229,13 @@ class MainActivity : AppCompatActivity() {
         tgwsJob?.cancel()
         tgwsJob = lifecycleScope.launch { TgWsClient.state.collect { renderTgws(it) } }
         syncBypassState()
+        // 4.12.2: broadcast сервиса мог пройти мимо, пока активность была
+        // на паузе (приёмник снят в onPause). Если сервис уже не в
+        // состоянии Connecting — флаг подключения снимаем здесь, иначе
+        // кнопка «Подключить» останется заблокированной навсегда.
+        if (dev.flicker.vpn.data.AppState.status != dev.flicker.vpn.data.ServiceStatus.Connecting) {
+            Repository.setUi { it.copy(connecting = false) }
+        }
         renderUi()
         binding.root.removeCallbacks(trafficTicker)
         binding.root.postDelayed(trafficTicker, TRAFFIC_REFRESH_MS)
@@ -529,32 +571,119 @@ class MainActivity : AppCompatActivity() {
         val ui = Repository.ui.value
         val rows = Repository.servers.value
         adapter.submit(rows, Repository.selectedId, checkingIds)
-        binding.emptyHint.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+        updateEmptyHint()
         binding.progress.visibility =
             if (ui.refreshing || ui.probing) View.VISIBLE else View.INVISIBLE
 
         binding.btnRefresh.isEnabled = !ui.refreshing && !ui.probing
-        binding.btnProbe.isEnabled = !ui.refreshing && !ui.probing && rows.isNotEmpty() && !ui.connected
-        binding.btnConnect.isEnabled = !ui.refreshing
+        // 4.12.2: во время скана кнопка остаётся активной — это «Отмена».
+        binding.btnProbe.isEnabled = !ui.refreshing && rows.isNotEmpty() && !ui.connected
+        binding.btnProbe.setText(
+            if (ui.probing) R.string.btn_cancel_probe else R.string.btn_probe
+        )
+        binding.btnConnect.isEnabled = !ui.refreshing && !ui.connecting
 
         val selected = Repository.selectedServer()
-        if (ui.connected) {
-            binding.statusBadge.setText(R.string.status_connected)
-            binding.statusBadge.setBackgroundResource(R.drawable.badge_ok)
-            binding.statusText.text = getString(R.string.status_connected_to, ui.connectedName)
-            binding.btnConnect.setText(R.string.btn_disconnect)
-        } else {
-            binding.statusBadge.setText(R.string.status_disconnected)
-            binding.statusBadge.setBackgroundResource(R.drawable.badge_off)
-            binding.statusText.text = selected?.let {
-                getString(R.string.status_selected, it.name)
-            } ?: getString(R.string.status_no_selection)
-            binding.btnConnect.setText(R.string.btn_connect)
+        val appState = dev.flicker.vpn.data.AppState.status
+        when {
+            ui.connected -> {
+                binding.statusBadge.setText(R.string.status_connected)
+                binding.statusBadge.setBackgroundResource(R.drawable.badge_ok)
+                binding.statusText.text = getString(R.string.status_connected_to, ui.connectedName)
+                binding.btnConnect.setText(R.string.btn_disconnect)
+            }
+            ui.connecting -> {
+                // 4.12.2: в 4.12.1 этого состояния в UI не было вообще:
+                // кнопка оставалась «Подключить», и двойной тап запускал
+                // второй параллельный startTunnel (гонка в сервисе).
+                binding.statusBadge.setText(R.string.status_connecting)
+                binding.statusBadge.setBackgroundResource(R.drawable.badge_off)
+                binding.statusText.text = selected?.let {
+                    "${getString(R.string.status_connecting)} ${it.name}"
+                } ?: getString(R.string.status_connecting)
+                binding.btnConnect.setText(R.string.status_connecting)
+            }
+            appState == dev.flicker.vpn.data.ServiceStatus.Failed -> {
+                // 4.12.2: причина неудачи — на экране, а не только в
+                // диалоге, который закрывается и забывается.
+                binding.statusBadge.setText(R.string.status_failed)
+                binding.statusBadge.setBackgroundResource(R.drawable.badge_off)
+                binding.statusText.text = dev.flicker.vpn.data.AppState.lastError?.let {
+                    getString(R.string.status_failed_reason, it)
+                } ?: getString(R.string.status_disconnected)
+                binding.btnConnect.setText(R.string.btn_connect)
+            }
+            ui.statusText.isNotBlank() -> {
+                // Прогресс скана/обновления — его пишет Repository
+                // («Фаза 1/2 · проверено N/M · живых K»); раньше renderUi
+                // затирал его текстом выбранного узла при каждом обновлении.
+                binding.statusBadge.setText(R.string.status_disconnected)
+                binding.statusBadge.setBackgroundResource(R.drawable.badge_off)
+                binding.statusText.text = ui.statusText
+                binding.btnConnect.setText(R.string.btn_connect)
+            }
+            else -> {
+                binding.statusBadge.setText(R.string.status_disconnected)
+                binding.statusBadge.setBackgroundResource(R.drawable.badge_off)
+                binding.statusText.text = selected?.let {
+                    getString(R.string.status_selected, it.name)
+                } ?: getString(R.string.status_no_selection)
+                binding.btnConnect.setText(R.string.btn_connect)
+            }
         }
+
+        // Подпись кнопки сортировки — текущее состояние фильтра.
+        binding.btnSortLatency.setText(
+            if (adapter.isSortByLatency()) R.string.sort_latency_on else R.string.sort_latency_off
+        )
 
         renderStateCard(ui, selected)
         renderDesyncBanner()
         renderModeButtons()
+        refreshMenuState()
+    }
+
+    /**
+     * Пустота бывает двух видов: серверов нет вообще — или фильтр всё
+     * спрятал. Второе — честное сообщение, а не «список пуст».
+     * Вызывается и из renderUi, и из наблюдателя адаптера: ListAdapter
+     * считает diff асинхронно, и itemCount догоняет submit() с задержкой.
+     */
+    private fun updateEmptyHint() {
+        val rows = Repository.servers.value
+        val shown = adapter.itemCount
+        binding.emptyHint.visibility = if (rows.isEmpty() || shown == 0) View.VISIBLE else View.GONE
+        binding.emptyHint.text = if (rows.isNotEmpty() && shown == 0) {
+            getString(R.string.empty_hint_filtered)
+        } else {
+            getString(R.string.empty_hint)
+        }
+    }
+
+    private var lastMenuState: Triple<Boolean, Boolean, Boolean>? = null
+
+    /**
+     * Меню — только когда изменилось состояние, от которого оно зависит.
+     * renderUi вызывается часто (каждое обновление списка), дёргать
+     * invalidateOptionsMenu() каждый раз — лишняя работа.
+     */
+    private fun refreshMenuState() {
+        val ui = Repository.ui.value
+        val state = Triple(ui.refreshing || ui.probing, ui.connected, tester != null)
+        if (state == lastMenuState) return
+        lastMenuState = state
+        invalidateOptionsMenu()
+    }
+
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        val ui = Repository.ui.value
+        // 4.12.2: меню отражает состояние. В 4.12.1 пункты были всегда
+        // активны: «Обновить подписки» во время обновления и
+        // «Подобрать обход DPI» при поднятом туннеле молча делали странное
+        // (тестер поднимает свой byedpi рядом с работающим туннелем).
+        menu.findItem(R.id.action_update_subs)?.isEnabled = !ui.refreshing && !ui.probing
+        menu.findItem(R.id.action_strategy_test)?.isEnabled = !ui.connected && tester == null
+        return super.onPrepareOptionsMenu(menu)
     }
 
     private val TRAFFIC_REFRESH_MS = 1_500L
@@ -656,10 +785,16 @@ class MainActivity : AppCompatActivity() {
         val bypass = mode == Prefs.MODE_BYPASS
         val ui = Repository.ui.value
         binding.serverList.visibility = if (bypass) View.GONE else View.VISIBLE
-        binding.emptyHint.visibility =
-            if (!bypass && Repository.servers.value.isEmpty()) View.VISIBLE else View.GONE
+        binding.filterRow.visibility = if (bypass) View.GONE else View.VISIBLE
+        if (bypass) {
+            binding.emptyHint.visibility = View.GONE
+        } else {
+            updateEmptyHint()
+        }
         binding.btnRefresh.isEnabled = !bypass && !ui.refreshing && !ui.probing
-        binding.btnProbe.isEnabled = !bypass && !ui.refreshing && !ui.probing && !ui.connected
+        // 4.12.2: во время скана кнопка — «Отмена», поэтому остаётся активной.
+        binding.btnProbe.isEnabled = !bypass && !ui.refreshing && !ui.connected &&
+            Repository.servers.value.isNotEmpty()
     }
 
     private fun setMode(mode: String) {
@@ -701,45 +836,35 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /**
+     * 4.12.2: запуск двухфазного скана. Планирование, фазы, инкрементное
+     * применение вердиктов и итог — внутри Repository.probeAll; здесь
+     * только спиннеры на строках (checkingIds) и показ итога тостом.
+     * Прогресс («Фаза 1/2 · проверено N/M · живых K») пишет сам Repository
+     * в ui.statusText — renderUi его показывает, а не затирает.
+     */
     private fun probeServers() {
+        if (Repository.ui.value.probing) return
         checkingIds.clear()
-        lifecycleScope.launch {
-            val specs = withContext(Dispatchers.IO) {
-                if (!Native.ready) JSONArray() else try {
-                    JSONArray(Mobile.probeSpecsFromServers(Repository.rawServers(), Repository.allowHY2))
-                } catch (e: Throwable) {
-                    Log.w(FlickerApp.TAG, "probeSpecsFromServers", e)
-                    JSONArray()
-                }
-            }
-            startProbing(specs)
-        }
-    }
-
-    private fun startProbing(specs: JSONArray) {
-        val total = specs.length()
-        if (total == 0) {
-            toast(getString(R.string.err_nothing_to_probe))
-            return
-        }
-        var done = 0
         Repository.probeAll(
             onStage = { id, stage ->
+                // Колбэк — на Go-потоке; UI трогаем только через runOnUiThread.
+                // "done" — вердикт по узлу готов (строка больше не «проверяется»);
+                // любой другой этап — узел в работе.
                 val name = stage.optString("stage")
-                val terminal = stage.optBoolean("fatal") || name == "geoip" ||
-                    (name == "http" && !stage.optBoolean("ok"))
-                if (terminal && checkingIds.add(id)) {
-                    done++
-                    runOnUiThread {
-                        binding.statusText.text = getString(R.string.status_probing, done, total)
-                        adapter.setChecking(checkingIds)
+                runOnUiThread {
+                    if (name == "done") {
+                        checkingIds.remove(id)
+                    } else if (id.isNotEmpty()) {
+                        checkingIds.add(id)
                     }
+                    adapter.setChecking(checkingIds)
                 }
             },
             onDone = { text ->
                 runOnUiThread {
                     checkingIds.clear()
-                    Repository.setUi { it.copy(probing = false, statusText = "") }
+                    adapter.setChecking(checkingIds)
                     if (text.isNotBlank()) toast(text)
                     renderUi()
                 }
@@ -771,6 +896,18 @@ class MainActivity : AppCompatActivity() {
             toast(getString(R.string.err_demo_server))
             return
         }
+        // 4.12.2: выбранный узел мёртв, а живой кандидат есть — не тратим
+        // попытку подключения (и секунды авто-перебора) на заведомо дохлый
+        // узел: берём живого сразу и честно говорим об этом.
+        if (row.alive == 0) {
+            val live = Repository.bestAliveServer()
+            if (live != null && live.id != row.id) {
+                Repository.setSelectedId(live.id)
+                row = live
+                toast("Выбранный узел мёртв — подключаюсь к ${live.name}")
+                renderUi()
+            }
+        }
         if (Prefs.mode(this) == "proxy") {
             connectNow()
             return
@@ -785,6 +922,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectNow() {
         val json = Repository.selectedServerJson() ?: return
+        // 4.12.2: защита от двойного тапа — второй запуск, пока первый
+        // ещё поднимает туннель, игнорируется (см. также гард в сервисе).
+        if (Repository.ui.value.connecting) return
+        Repository.setUi { it.copy(connecting = true) }
+        renderUi()
         binding.statusText.text = getString(R.string.status_connecting)
         if (!Native.ready) {
             AlertDialog.Builder(this)
@@ -792,6 +934,7 @@ class MainActivity : AppCompatActivity() {
                 .setMessage(Native.userVisibleError ?: getString(R.string.err_native_missing))
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
+            Repository.setUi { it.copy(connecting = false) }
             renderUi()
             return
         }
@@ -812,6 +955,7 @@ class MainActivity : AppCompatActivity() {
                     .setMessage(error)
                     .setPositiveButton(android.R.string.ok, null)
                     .show()
+                Repository.setUi { it.copy(connecting = false) }
                 renderUi()
                 return@launch
             }
@@ -851,6 +995,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun startBypassNow() {
         pendingBypass = false
+        // 4.12.2: тот же флаг «подключение», что и в connectNow.
+        if (Repository.ui.value.connecting) return
+        Repository.setUi { it.copy(connecting = true) }
+        renderUi()
         binding.statusText.text = getString(R.string.status_connecting)
         TunnelService.start(this@MainActivity, TunnelService.BYPASS_NO_SERVER)
     }
@@ -1068,6 +1216,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnect() {
+        // 4.12.2: снимаем флаг подключения сразу — кнопку «Подключить»
+        // не должно клинить, если отключение нажали прямо во время
+        // подключения. Сервисный broadcast подтвердит состояние следом.
+        Repository.setUi { it.copy(connecting = false) }
         TunnelService.stop(this)
         renderUi()
     }

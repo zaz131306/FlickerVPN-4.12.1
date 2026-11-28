@@ -109,6 +109,22 @@ object Prefs {
     fun setAutoReconnect(context: Context, value: Boolean) =
         prefs(context).edit { putBoolean(KEY_AUTO_RECONNECT, value) }
 
+    // v4.12.2: фильтр списка серверов (сохраняется между запусками).
+    private const val KEY_LIST_ALIVE_ONLY = "list_alive_only"
+    private const val KEY_LIST_SORT_LATENCY = "list_sort_latency"
+
+    fun listAliveOnly(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_LIST_ALIVE_ONLY, false)
+
+    fun setListAliveOnly(context: Context, value: Boolean) =
+        prefs(context).edit { putBoolean(KEY_LIST_ALIVE_ONLY, value) }
+
+    fun listSortByLatency(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_LIST_SORT_LATENCY, false)
+
+    fun setListSortByLatency(context: Context, value: Boolean) =
+        prefs(context).edit { putBoolean(KEY_LIST_SORT_LATENCY, value) }
+
     /**
      * Показывали ли уже диалог про оптимизацию батареи.
      * Без этого флага диалог вылезает при каждом запуске и раздражает.

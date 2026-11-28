@@ -233,12 +233,19 @@ const (
 // StageResult — результат одного этапа (стримится в расширение).
 type StageResult struct {
 	ID        string `json:"id"`
-	Stage     string `json:"stage"` // tcp | quic | http | geoip
+	Stage     string `json:"stage"` // tcp | quic | http | geoip | done
 	OK        bool   `json:"ok"`
 	Fatal     bool   `json:"fatal"` // продолжать бессмысленно
 	LatencyMs int    `json:"latencyMs"`
+	TcpMs     int    `json:"tcpMs,omitempty"` // TCP-рукопожатие (этап 1)
 	ErrClass  string `json:"errClass,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// Итоговые поля — заполняются только для stage == "done" (см. Run):
+	// вердикт по узлу целиком, чтобы вызывающая сторона могла применить
+	// его инкрементно, не дожидаясь конца всего прогона.
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"countryCode,omitempty"`
+	ExitIP      string `json:"exitIp,omitempty"`
 }
 
 // Result — итог по серверу.
@@ -1030,6 +1037,19 @@ func Run(ctx context.Context, specs []ServerSpec, opts Options, onStage func(Sta
 			defer wg.Done()
 			defer func() { <-sem }()
 			results[i] = runOne(ctx, spec, opts, onStage)
+			// Итоговый вердикт по узлу — стримится сразу, как узел готов.
+			// Без этого вызывающая сторона видит итог только в конце всего
+			// прогона (onProbeDone) и при обрыве по таймауту теряет ВСЁ:
+			// именно так выглядел «скан 120 секунд и слетел» в 4.12.1.
+			// Вердикт — единственный источник истины о живости узла;
+			// отдельные этапы (tcp/quic/http) его не заменяют.
+			r := results[i]
+			onStage(StageResult{
+				ID: r.ID, Stage: "done", OK: r.Alive, Fatal: !r.Alive,
+				LatencyMs: r.LatencyMs, TcpMs: r.TcpMs,
+				ErrClass: r.ErrClass, Error: r.Error,
+				Country: r.Country, CountryCode: r.CountryCode, ExitIP: r.ExitIP,
+			})
 		}(i, spec)
 	}
 	wg.Wait()
