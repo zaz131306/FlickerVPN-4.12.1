@@ -239,6 +239,45 @@ jobs:
         run: |
           sdkmanager --install "build-tools;${BUILD_TOOLS}" "platforms;android-35" "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Кэш Go-модулей
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ hashFiles('native/go.sum') }}
+          restore-keys: go-${{ runner.os }}-
+      - name: Установить gomobile (sagernet fork)
+        run: |
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build libflickerbox.so (arm64-v8a + x86_64)
+        working-directory: native
+        run: |
+          gomobile bind -v -trimpath -buildvcs=false \
+            -target android/arm64,android/amd64 \
+            -androidapi 24 \
+            -javapkg dev.flicker \
+            -libname flickerbox \
+            -tags "$GO_BUILD_TAGS" \
+            -ldflags "-s -w -checklinkname=0" \
+            -o ../android/app/libs/flicker-box.aar \
+            ./mobile github.com/sagernet/sing-box/experimental/libbox
+      - name: Проверить, что в AAR обе собираемые ABI
+        run: |
+          AAR=android/app/libs/flicker-box.aar
+          test -f "$AAR" || { echo "::error::AAR не собран"; exit 1; }
+          FOUND=$(unzip -l "$AAR" | grep -oE 'jni/[a-z0-9_-]+/libflickerbox\.so' | sort -u)
+          echo "$FOUND"
+          fail=0
+          for abi in arm64-v8a x86_64; do
+            echo "$FOUND" | grep -q "jni/$abi/" || { echo "::error::в AAR нет $abi"; fail=1; }
+          done
+          exit $fail
       - name: UI-тесты на эмуляторе x86_64
         uses: reactivecircus/android-emulator-runner@v2
         with:
