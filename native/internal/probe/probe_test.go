@@ -530,8 +530,14 @@ func TestRunEmitsDoneVerdictPerSpec(t *testing.T) {
 	if done["bad-dns"].ErrClass != ErrDNS {
 		t.Fatalf("bad-dns: done должен нести класс dns, получили %q", done["bad-dns"].ErrClass)
 	}
-	if done["alive"].LatencyMs < 0 || done["alive"].TcpMs < 0 {
-		t.Fatalf("alive: done обязан нести latencyMs и tcpMs: %+v", done["alive"])
+	// HY2 — UDP-протокол: TCP-порт сервер может не слушать вовсе, поэтому
+	// TcpMs для живого HY2-узла честно равен -1 («не измерялось»:
+	// ProbeTCP возвращает -1 при отказе соединения, а отказ TCP для HY2
+	// нефатален). Обязателен только latencyMs — медиана HTTP-проб через
+	// туннель; Kotlin использует tcpMs лишь как фолбэк при latencyMs == -1
+	// (см. Repository.kt: optInt("tcpMs", -1).takeIf { it >= 0 }).
+	if done["alive"].LatencyMs < 0 {
+		t.Fatalf("alive: done обязан нести latencyMs: %+v", done["alive"])
 	}
 }
 
