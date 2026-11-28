@@ -304,30 +304,30 @@ android {
     }
 
     // -----------------------------------------------------------------------
-    //  ABI-сплиты (4.12.2 — решение: ТОЛЬКО arm64-v8a).
+    //  ABI-сплиты — УБРАНЫ (4.12.2, исправление падения CI).
     //
-    //  Ядро libflickerbox.so существует только под arm64-v8a (vendored
-    //  jniLibs + gomobile AAR фильтруется abiFilters={arm64}). Сплиты
-    //  armeabi-v7a/x86/x86_64 собирались БЕЗ ядра: на таком устройстве
-    //  приложение открывается через initWithoutNative, но любой VPN-узел
-    //  недоступен — это поставка заведомо сломанных APK. Universal-APK
-    //  был «универсальным» только по имени (тот же размер, что arm64).
-    //  Поэтому релизные сплиты — один arm64-v8a.
+    //  Было: splits { abi { include("arm64-v8a") } }. CI падал на
+    //  конфигурации проекта: AGP запрещает одновременно ndk.abiFilters
+    //  и splits с тем же ABI —
+    //  "Conflicting configuration: 'arm64-v8a' in ndk abiFilters cannot
+    //  be present when splits abi filters are set: arm64-v8a".
+    //  А ndk.abiFilters убрать нельзя: он выводится из вендорного ядра
+    //  на диске ({arm64-v8a}) и он же задаёт ABI для ndk-build byedpi
+    //  (externalNativeBuild собирает ровно те ABI, что в abiFilters).
+    //
+    //  Сплиты здесь вообще не нужны: abiFilters={arm64-v8a} сам даёт
+    //  ровно один релизный APK только с arm64 .so — тот же итог, что
+    //  задумывался сплитами. Сплиты armeabi-v7a/x86/x86_64 и universal
+    //  убраны по той же причине, что и раньше: ядро libflickerbox.so
+    //  существует только под arm64-v8a, APK без ядра — заведомо
+    //  сломанные (см. историю в git: splits 4 ABI + universal).
     //
     //  x86_64 остаётся только как отладочная сборка для эмулятора
-    //  (UI-тесты в CI): ./gradlew -PnoAbiSplits connectedDebugAndroidTest
-    //  отключает сплиты совсем — один APK без ядра, для тестов UI.
-    //  Реальный туннель на эмуляторе не проверяется (ядро arm64-only) —
-    //  он проверяется только на телефоне.
+    //  (UI-тесты в CI): раньше это делал флаг -PnoAbiSplits, теперь
+    //  сплитов нет вовсе — debug всегда один APK. Реальный туннель
+    //  на эмуляторе не проверяется (ядро arm64-only) — он проверяется
+    //  только на телефоне.
     // -----------------------------------------------------------------------
-    splits {
-        abi {
-            isEnable = !project.hasProperty("noAbiSplits")
-            reset()
-            include("arm64-v8a")
-            isUniversalApk = false
-        }
-    }
 
     packaging {
         jniLibs {

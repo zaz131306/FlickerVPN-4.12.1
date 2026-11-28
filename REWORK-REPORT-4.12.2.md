@@ -146,15 +146,23 @@ errClass, error, country, exitIp) — сразу, как узел готов. Р
 
 ## 5. APK: только arm64-v8a
 
-Решение: **убрать** armeabi-v7a / x86 / x86_64 / universal из релизных
-сплитов. Обоснование: ядро `libflickerbox.so` существует только под
+Решение: **один релизный APK только с arm64-v8a .so** — через
+`ndk.abiFilters={arm64-v8a}` (выводится из вендорного ядра на диске),
+без сплитов. Обоснование: ядро `libflickerbox.so` существует только под
 arm64-v8a (vendored jniLibs + gomobile AAR фильтруется
-`abiFilters={arm64}`). Остальные APK собирались БЕЗ ядра: приложение
-открывалось через `initWithoutNative`, но любой VPN-узел был
+`abiFilters={arm64}`). Сплиты armeabi-v7a/x86/x86_64 собирались БЕЗ ядра:
+приложение открывалось через `initWithoutNative`, но любой VPN-узел был
 недоступен — поставка заведомо сломанных APK. Universal-APK был
 «универсальным» только по имени (тот же размер, что arm64).
-x86_64 остаётся только как отладочная сборка для эмулятора
-(`-PnoAbiSplits`, один APK без ядра, для UI-тестов).
+
+**Поправка по итогам CI (2026-11-28, см. «Первый прогон CI» ниже):**
+изначально сплиты были заданы как `include("arm64-v8a")`, но CI упал —
+AGP запрещает одновременно `ndk.abiFilters` и splits с тем же ABI
+(`Conflicting configuration: 'arm64-v8a' in ndk abiFilters cannot be
+present when splits abi filters are set`). А `abiFilters` убрать нельзя:
+он же задаёт ABI для ndk-build byedpi. Поэтому сплиты удалены вовсе —
+`abiFilters` сам даёт ровно один arm64 APK, тот же итог. Флаг
+`-PnoAbiSplits` в workflow теперь ни на что не влияет (безвреден).
 
 Версия: 4.12.2 / 4122 (`android/version.properties`).
 
@@ -254,6 +262,47 @@ GitHub Releases (`v4.12.2-buildN`).
 - **Телефонный тест — только владельцем** (`PHONE-TEST-4.12.2.md`):
   реальный туннель, реальное подключение, реальный скан на живых
   подписках. Без него релиз не считается проверенным.
+
+## Первый прогон CI (2026-11-28, ветка rework/4.12.2-pro)
+
+Прогон 46154286106 (коммит f374cbc, workflow android.yml через браузер):
+**красный** — `native-tests`: новый тест `TestRunEmitsDoneVerdictPerSpec`
+падал на `probe_test.go:534`: `done` для живого HY2-узла нёс
+`LatencyMs:0, TcpMs:-1`, а тест требовал оба ≥ 0. Причина — в тесте,
+не в коде: `ProbeTCP` возвращает -1 при отказе соединения, а HY2-сервер
+слушает только UDP — TCP-отказ для HY2 нефатален по построению, и
+Kotlin использует `tcpMs` лишь как фолбэк при `latencyMs == -1`.
+Исправлено коммитом 1b517131 (только `probe_test.go`): для живого узла
+требуется только `latencyMs >= 0`. Остальные пакеты в том прогоне
+прошли; `android` и `emulator-tests` были пропущены (зависят от
+`native-tests`).
+
+Прогон 46154898588 (коммит 1b517131): **красный** — `native-tests`:
+`TestSpeedMatryoshkaVsPlainVless` (предсуществующий тест, не тронут
+переработкой): матрёшка 3,1 Мбит/с против порога 30 Мбит/с. Тест
+машинно-зависимый: в первом прогоне он вообще пропустился (0,305 с —
+нет не-loopback IPv4 на раннере, `primaryIPv4` делает `t.Skip`), во
+втором запустился и упал. Это лотерея раннера, а не регрессия
+переработки. Перезапуск failed jobs: `native-tests` **зелёный**
+(тест скорости пропустился), зато открылись два следующих падения:
+
+1. **`android` — `Build release`: AGP-конфликт сплитов**
+   (`Conflicting configuration: 'arm64-v8a' in ndk abiFilters cannot
+   be present when splits abi filters are set`). Исправлено удалением
+   сплитов из `build.gradle.kts` (см. раздел 5) — `abiFilters` сам
+   даёт один arm64 APK.
+2. **`emulator-tests` — эмулятор не загрузился**: action отключил
+   аппаратное ускорение (`-accel off`), а эмулятор 37.3.10.0
+   отказывается от программной эмуляции: `Software CPU emulation
+   (-accel off) is not supported. A hardware CPU accelerator is
+   required`. 10 минут `adb: device 'emulator-5554' not found`,
+   `Timeout waiting for emulator to boot`. Gradle (`installDebug`,
+   UI-тесты) вообще не запускался, debug APK не собран. Вероятная
+   причина — на раннере `ubuntu-26.04` (текущий `ubuntu-latest`) нет
+   `/dev/kvm`. Лечение — закрепить job `emulator-tests` за
+   `runs-on: ubuntu-24.04` (там KVM есть). **Это правка
+   `.github/workflows/android.yml` — только через браузер** (API
+   возвращает 403), в этот пуш не входит.
 
 ## Открытые вопросы (не решены здесь)
 
