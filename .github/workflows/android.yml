@@ -250,7 +250,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 4096
           disable-animations: true
           emulator-boot-timeout: 1800
-          script: cd android && chmod +x gradlew && ./gradlew --no-daemon -PnoAbiSplits installDebug --stacktrace && (adb shell pm grant dev.flicker.vpn.debug android.permission.POST_NOTIFICATIONS || true) && ./gradlew --no-daemon -PnoAbiSplits connectedDebugAndroidTest --stacktrace
+          script: cd android && chmod +x gradlew && ./gradlew --no-daemon -PnoAbiSplits installDebug --stacktrace && (adb shell pm grant dev.flicker.vpn.debug android.permission.POST_NOTIFICATIONS || true) && ./gradlew --no-daemon -PnoAbiSplits connectedDebugAndroidTest --stacktrace; TEST_EXIT=$?; adb logcat -d > ../logcat.txt || true; exit $TEST_EXIT
       - name: Контрольные суммы debug APK
         if: always()
         run: |
@@ -269,4 +269,11 @@ jobs:
           path: |
             android/app/build/outputs/apk/debug/*.apk
             android/app/build/outputs/apk/debug/SHA256SUMS.txt
+          if-no-files-found: warn
+      - name: Logcat эмулятора при падении
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logcat
+          path: logcat.txt
           if-no-files-found: warn
