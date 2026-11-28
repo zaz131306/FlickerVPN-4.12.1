@@ -219,7 +219,7 @@ jobs:
 
   emulator-tests:
     name: Emulator UI tests (scan + flows)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: native-tests
     steps:
