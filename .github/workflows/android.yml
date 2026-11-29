@@ -217,7 +217,7 @@ jobs:
             android/app/build/outputs/mapping/release/*.txt
           if-no-files-found: ignore
 
-emulator-tests:
+  emulator-tests:
     name: Emulator UI tests (scan + flows)
     runs-on: macos-14
     timeout-minutes: 90
