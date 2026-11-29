@@ -286,7 +286,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 4096
           disable-animations: true
           emulator-boot-timeout: 900
-          script: cd android && chmod +x gradlew && ./gradlew --no-daemon -PnoAbiSplits installDebug --stacktrace && (adb shell pm grant dev.flicker.vpn.debug android.permission.POST_NOTIFICATIONS || true) && ./gradlew --no-daemon -PnoAbiSplits connectedDebugAndroidTest --stacktrace; TEST_EXIT=$?; adb logcat -d > ../logcat.txt || true; exit $TEST_EXIT
+          script: cd android && chmod +x gradlew && ./gradlew --no-daemon -PnoAbiSplits installDebug --stacktrace && (adb shell pm grant dev.flicker.vpn.debug android.permission.POST_NOTIFICATIONS || true) && adb shell cmd package compile -m speed -f dev.flicker.vpn.debug && ./gradlew --no-daemon -PnoAbiSplits connectedDebugAndroidTest --stacktrace; TEST_EXIT=$?; adb logcat -d > ../logcat.txt || true; exit $TEST_EXIT
       - name: Контрольные суммы debug APK
         if: always()
         run: |
